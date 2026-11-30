@@ -1,142 +1,122 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SiteShell } from "@/components/SiteShell";
 import { useSurvival } from "@/components/SurvivalProvider";
+import styles from "./page.module.css";
+import { OfficeScene, type SceneHit } from "./OfficeScene";
 
-const objects = [
-  ["📊", "Excel spreadsheet"], ["🖨️", "Office printer"], ["💻", "Laptop"],
-  ["📽️", "PowerPoint deck"], ["⏰", "Monday alarm"], ["🪑", "Meeting chair"],
-  ["📧", "Reply-all email"], ["📅", "Calendar invite"], ["📎", "Urgent attachment"]
-];
+const SESSION_SECONDS = 90;
+const weapons = [
+  { id: "bat", name: "BASEBALL BAT", icon: "🏏", power: 1.15, cooldown: 330 },
+  { id: "hammer", name: "SLEDGEHAMMER", icon: "🔨", power: 1.8, cooldown: 600 },
+  { id: "crowbar", name: "CROWBAR", icon: "🪝", power: 1.35, cooldown: 420 },
+  { id: "extinguisher", name: "FIRE EXTINGUISHER", icon: "🧯", power: 1.55, cooldown: 500 },
+  { id: "chair", name: "OFFICE CHAIR", icon: "🪑", power: 2.1, cooldown: 720 },
+  { id: "hands", name: "BARE HANDS", icon: "👊", power: .7, cooldown: 250 }
+] as const;
+
+type Weapon = typeof weapons[number]["id"];
+type Notice = { id: number; text: string; critical: boolean };
 
 export default function RageRoomPage() {
-  const { recordAction, playSound } = useSurvival();
-  const [score, setScore] = useState(0);
-  const [smashed, setSmashed] = useState<Set<string>>(new Set());
-  const [last, setLast] = useState("");
+  const sceneRef = useRef<OfficeScene | null>(null);
+  const [seconds, setSeconds] = useState(SESSION_SECONDS);
+  const [active, setActive] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [weapon, setWeapon] = useState<Weapon>("bat");
   const [combo, setCombo] = useState(0);
-  const [dragging, setDragging] = useState("");
-  const [dragOver, setDragOver] = useState(false);
+  const [score, setScore] = useState(0);
+  const [destroyed, setDestroyed] = useState(0);
+  const [objects, setObjects] = useState(0);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [webglError, setWebglError] = useState("");
+  const [cameraMessage, setCameraMessage] = useState("DRAG TO ORBIT · WHEEL TO ZOOM · CLICK OBJECTS TO SMASH");
+  const { points, recordAction, playSound, campaign, updateCampaign } = useSurvival();
+  const weaponRef = useRef(weapon);
+  const cooldownRef = useRef(0);
   const comboRef = useRef(0);
-  const lastHitRef = useRef(0);
-  const timerRef = useRef<number | null>(null);
-  const activeDragRef = useRef<{ name: string; x: number; y: number; moved: boolean } | null>(null);
-  const skipClickRef = useRef(false);
-  const dropZoneRef = useRef<HTMLDivElement>(null);
+  const comboTimeRef = useRef(0);
+  const sessionAwarded = useRef(false);
+  const noticeId = useRef(0);
 
-  function smash(name: string) {
-    if (smashed.has(name)) return;
+  useEffect(() => { weaponRef.current = weapon; }, [weapon]);
+
+  const onHit = useCallback((hit: SceneHit) => {
+    if (!active || paused || seconds <= 0 || Date.now() < cooldownRef.current) return;
+    const selected = weapons.find((item) => item.id === weaponRef.current) || weapons[0];
+    cooldownRef.current = Date.now() + selected.cooldown;
     const now = Date.now();
-    const nextCombo = now - lastHitRef.current < 1500 ? comboRef.current + 1 : 1;
-    const earned = 15 * Math.min(nextCombo, 5);
-    comboRef.current = nextCombo;
-    lastHitRef.current = now;
-    setCombo(nextCombo);
-    setSmashed((current) => new Set(current).add(name));
-    setScore((current) => current + earned);
-    setLast(name);
-    recordAction(earned);
+    const nextCombo = now - comboTimeRef.current < 1800 ? comboRef.current + 1 : 1;
+    comboRef.current = nextCombo; comboTimeRef.current = now;
+    const critical = Math.random() < .15 || hit.critical;
+    const reward = Math.round(hit.value * selected.power * (1 + Math.min(nextCombo - 1, 8) * .14) * (critical ? 1.8 : 1));
+    setCombo(nextCombo); setScore((value) => value + reward); setDestroyed((value) => value + (hit.destroyed ? 1 : 0));
+    recordAction(reward);
+    updateCampaign({ totalDestructionScore: campaign.totalDestructionScore + reward, combos: Math.max(campaign.combos, nextCombo) });
+    setNotice({ id: ++noticeId.current, text: `${critical ? "CRITICAL SMASH · " : ""}${hit.label.toUpperCase()} +${reward} RP${nextCombo > 2 ? ` · MELTDOWN ×${nextCombo}` : ""}`, critical });
     playSound("hit");
-    if (timerRef.current) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCombo(0), 1600);
-  }
+  }, [active, paused, seconds, recordAction, updateCampaign, campaign.totalDestructionScore, campaign.combos, playSound]);
 
-  function resetRoom() {
-    setSmashed(new Set());
-    setLast("");
-    setCombo(0);
-    comboRef.current = 0;
-  }
+  useEffect(() => {
+    if (!active || paused || seconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setSeconds((value) => {
+        if (value <= 1) { window.clearInterval(timer); return 0; }
+        return value - 1;
+      });
+      if (Date.now() - comboTimeRef.current > 1800 && comboRef.current) { comboRef.current = 0; setCombo(0); }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active, paused, seconds]);
 
-  function startPointerDrag(name: string, event: React.PointerEvent<HTMLButtonElement>) {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    activeDragRef.current = { name, x: event.clientX, y: event.clientY, moved: false };
-  }
+  useEffect(() => {
+    if (seconds !== 0 || sessionAwarded.current) return;
+    sessionAwarded.current = true;
+    const completion = 100 + Math.min(destroyed * 8, 240);
+    recordAction(completion);
+    setScore((value) => value + completion);
+    setNotice({ id: ++noticeId.current, text: `SHIFT COMPLETE BONUS +${completion} RP`, critical: true });
+    playSound("success");
+  }, [seconds, destroyed, recordAction, playSound]);
 
-  function movePointerDrag(event: React.PointerEvent<HTMLButtonElement>) {
-    const active = activeDragRef.current;
-    if (!active) return;
-    if (Math.hypot(event.clientX - active.x, event.clientY - active.y) > 10) active.moved = true;
-    if (!active.moved) return;
-    const bounds = dropZoneRef.current?.getBoundingClientRect();
-    setDragOver(Boolean(bounds && event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom));
-  }
+  useEffect(() => {
+    let cancelled = false;
+    let scene: OfficeScene | null = null;
+    async function init() {
+      if (!active || paused || seconds <= 0) return;
+      const canvas = document.getElementById("rage-office-canvas") as HTMLCanvasElement | null;
+      if (!canvas || sceneRef.current) return;
+      try {
+        scene = await OfficeScene.create(canvas, onHit, (count) => setObjects(count), (message) => setCameraMessage(message));
+        if (cancelled) { scene?.dispose(); return; }
+        sceneRef.current = scene;
+      } catch (error) {
+        setWebglError(error instanceof Error ? error.message : "3D graphics could not start in this browser.");
+      }
+    }
+    void init();
+    return () => { cancelled = true; scene?.dispose(); if (sceneRef.current === scene) sceneRef.current = null; };
+  }, [active, paused, seconds, onHit]);
 
-  function endPointerDrag(event: React.PointerEvent<HTMLButtonElement>) {
-    const active = activeDragRef.current;
-    activeDragRef.current = null;
-    if (!active?.moved) return;
-    skipClickRef.current = true;
-    window.requestAnimationFrame(() => { skipClickRef.current = false; });
-    const bounds = dropZoneRef.current?.getBoundingClientRect();
-    const droppedInZone = Boolean(bounds && event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom);
-    setDragging("");
-    setDragOver(false);
-    if (droppedInZone) smash(active.name);
-  }
+  function start() { sessionAwarded.current = false; setSeconds(SESSION_SECONDS); setScore(0); setDestroyed(0); setCombo(0); comboRef.current = 0; setPaused(false); setWebglError(""); setActive(true); }
+  function resetCamera() { sceneRef.current?.resetCamera(); setCameraMessage("CAMERA RESET · DRAG TO ORBIT · WHEEL TO ZOOM"); }
+  const progress = objects ? Math.min(100, Math.round((destroyed / objects) * 100)) : 0;
 
-  function handleDrop(event: React.DragEvent<HTMLDivElement>) {
-    event.preventDefault();
-    const name = event.dataTransfer.getData("text/plain") || dragging;
-    if (name) smash(name);
-    setDragging("");
-    setDragOver(false);
-  }
-
-  return (
-    <SiteShell active="RAGE ROOM">
-      <div className="content">
-        <section className="section-heading">
-          <div><h2>Rage Room.</h2><p>All the satisfaction. None of the property damage.</p></div>
-          <span className="status-stamp">VIRTUAL DESTRUCTION ONLY</span>
-        </section>
-        <div className="game-panel">
-          <div className="score-panel" style={{marginTop:0,marginBottom:20}}>
-            <div><small>DESTRUCTION SCORE</small><div className="score-value">{score}</div></div>
-            <div className="score-note">Objects obliterated: {smashed.size}/{objects.length}<br/>Your actual office: untouched.</div>
-          </div>
-          <div className="game-toolbar">
-            <span>CLICK TO SMASH · DRAG INTO THE SHREDDER</span>
-            {combo > 1 && <span className="combo-meter" role="status">COMBO ×{Math.min(combo, 5)} · SCORE MULTIPLIED</span>}
-          </div>
-          <div className="object-grid" aria-label="Virtual office objects">
-            {objects.map(([emoji, name]) => (
-              <button
-                className={`object-button rage-object ${smashed.has(name) ? "smashed" : ""} ${dragging === name ? "dragging" : ""}`}
-                key={name}
-                draggable={false}
-                disabled={smashed.has(name)}
-                onClick={() => { if (!skipClickRef.current) smash(name); }}
-                onPointerDown={(event) => startPointerDrag(name, event)}
-                onPointerMove={movePointerDrag}
-                onPointerUp={endPointerDrag}
-                onPointerCancel={() => { activeDragRef.current = null; setDragging(""); setDragOver(false); }}
-                aria-label={`Smash ${name}`}
-              >
-                <span aria-hidden="true">{smashed.has(name) ? "💥" : emoji}</span>{name}
-                <small style={{display:"block",marginTop:8}}>SMASH +15</small>
-              </button>
-            ))}
-          </div>
-          <div
-            ref={dropZoneRef}
-            className={`smash-zone ${dragOver ? "drag-over" : ""}`}
-            onDragOver={(event) => { event.preventDefault(); setDragOver(true); }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={handleDrop}
-            aria-label="Drop an office object here to shred it"
-          >
-            <div><strong>▤ THE VIRTUAL SHREDDER ▤</strong>Drop a draggable object here for the dramatic exit.</div>
-          </div>
-          {last && <div className="result-box" role="status" aria-live="polite">💥 {last.toUpperCase()} HAS BEEN SENT TO THE PIXEL AFTERLIFE. +{15 * Math.min(combo || 1, 5)} RP.</div>}
-          {smashed.size === objects.length && <div className="result-box" role="status"><b>ROOM CLEARED. YOUR PRINTER HAS BEEN REINCARNATED AS A HOUSEPLANT.</b></div>}
-          <div className="button-row">
-            {smashed.size > 0 && <button className="pixel-button dark" type="button" onClick={resetRoom}>RESET THE ROOM ↻</button>}
-            <span className="microcopy">Sound effects are opt-in. Everything destroyed here is fictional and stays on this screen.</span>
-          </div>
-        </div>
-      </div>
-    </SiteShell>
-  );
+  return <SiteShell active="RAGE ROOM"><div className={styles.page}>
+    <header className={styles.heading}><div><span className={styles.kicker}>EMPLOYEE SURVIVAL DIVISION · 3D SIMULATOR</span><h1>RAGE ROOM</h1><p>Clock in. Pick a tool. Turn this beige nightmare into expensive confetti.</p></div><div className={styles.points}>✳ {points.toLocaleString()} RP<small>SHARED SURVIVAL POINTS</small></div></header>
+    <div className={styles.hud}><div><small>SHIFT TIMER</small><b className={seconds <= 10 ? styles.urgent : ""}>{`00:${seconds.toString().padStart(2, "0")}`}</b></div><div><small>COMBO</small><b className={combo > 1 ? styles.combo : ""}>×{combo}</b></div><div><small>DESTRUCTION</small><b>{progress}%</b></div><div><small>SESSION SCORE</small><b>{score.toLocaleString()}</b></div><div><small>OBJECTS SMASHED</small><b>{destroyed}/{objects}</b></div></div>
+    <div className={styles.meter}><i style={{ width: `${progress}%` }} /></div>
+    <div className={styles.stage}>
+      <canvas id="rage-office-canvas" className={styles.canvas} aria-label="Interactive 3D office. Drag to rotate camera, scroll to zoom, click office objects to destroy them." />
+      {!active && !webglError && <div className={styles.overlay}><span>THE OFFICE IS ON FIRE.</span><p>Well, metaphorically. Click to start your 90-second destruction shift.</p><button onClick={start}>START THE SHIFT →</button></div>}
+      {paused && <div className={styles.pauseOverlay}><b>SHIFT PAUSED</b><button onClick={() => setPaused(false)}>RESUME THE CARNAGE</button></div>}
+      {seconds === 0 && active && <div className={styles.results}><span>SHIFT COMPLETE</span><h2>OFFICE MELTDOWN.</h2><p>{destroyed} objects wrecked · {score.toLocaleString()} score · best combo ×{combo}</p><p className={styles.resultRp}>RAGE POINTS ARE SAVED TO YOUR SHARED GAME WALLET.</p><button onClick={start}>PLAY AGAIN →</button></div>}
+      {webglError && <div className={styles.error}><b>3D OFFICE UNAVAILABLE</b><p>{webglError}</p><p>Try a WebGL-enabled browser or device. Your Rage Points and other game modes remain safe.</p><button onClick={() => { setWebglError(""); setActive(false); }}>BACK TO RAGE ROOM</button></div>}
+      {notice && active && seconds > 0 && <div key={notice.id} className={`${styles.notice} ${notice.critical ? styles.critical : ""}`} role="status">✹ {notice.text}</div>}
+    </div>
+    <div className={styles.sceneTools}><span>{cameraMessage}</span><button onClick={resetCamera} disabled={!active || seconds === 0}>⌖ RESET CAMERA</button><button onClick={() => { if (!active) start(); else setPaused((value) => !value); }} disabled={seconds === 0}>{paused ? "▶ RESUME" : "Ⅱ PAUSE"}</button><button onClick={start}>↻ RESTART</button></div>
+    <section className={styles.weaponPanel}><div className={styles.weaponHeading}><div><h2>SELECT YOUR IMPLEMENT</h2><p>Click a tool, then click (or swing across) an office object.</p></div><span>ACTIVE: {weapons.find((item) => item.id === weapon)?.name}</span></div><div className={styles.weapons}>{weapons.map((item) => <button key={item.id} className={weapon === item.id ? styles.selected : ""} onClick={() => setWeapon(item.id)} disabled={seconds === 0}><span>{item.icon}</span><b>{item.name}</b><small>POWER {Math.round(item.power * 100)}%</small></button>)}</div></section>
+    <p className={styles.help}>MOUSE / TOUCH: click objects to swing · drag to orbit · scroll/pinch to zoom. Keyboard: 1–6 select tool, click to smash. Destruction uses prebuilt pieces and virtual physics; your real office remains untouched.</p>
+  </div></SiteShell>;
 }
