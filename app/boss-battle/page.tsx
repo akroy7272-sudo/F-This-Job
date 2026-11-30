@@ -1,134 +1,120 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SiteShell } from "@/components/SiteShell";
 import { useSurvival } from "@/components/SurvivalProvider";
+import { OfficeFightEngine, type FightSnapshot } from "./OfficeFightEngine";
+import styles from "./page.module.css";
 
-const styles = ["PROFESSIONAL", "PASSIVE AGGRESSIVE", "SAVAGE", "UNHINGED"] as const;
-const stylePoints = [10, 20, 30, 40];
-
-const bosses = [
-  {
-    name: "THE VISIONARY",
-    title: "VP OF VAGUE PRIORITIES",
-    emoji: "👔",
-    messages: [
-      { question: "Can you quickly jump on a call?", replies: ["Certainly. Please send an agenda and the expected outcome.", "Sure. Is there an agenda, or are we freestyle wasting time?", "My calendar says no, and for once we agree.", "I can, but only if we replace the call with a tasteful silence."] },
-      { question: "Let's circle back on this.", replies: ["Of course. I will add a follow-up with a clear decision owner.", "We have circled this enough to qualify as a screensaver.", "Could we try moving forward instead of orbiting?", "I have become one with the circle. Send snacks."] },
-      { question: "We need to think outside the box.", replies: ["Happy to. What constraints should I keep in view?", "Great. Is the box billable by the hour?", "The box has an agenda and a calendar invite.", "I have left the box. It was a meeting room."] }
-    ]
-  },
-  {
-    name: "THE CALENDAR TYRANT",
-    title: "DIRECTOR OF QUICK SYNCS",
-    emoji: "📅",
-    messages: [
-      { question: "I booked over your lunch. It's only 30 minutes.", replies: ["I am unavailable then. Please send another time.", "No worries, I was just planning to eat food like a mammal.", "Declining. My lunch has seniority over this meeting.", "I will attend as a sandwich. Do not expect answers."] },
-      { question: "Can you finish this before EOD?", replies: ["I can confirm a timeline once we agree on the priority.", "Which EOD? Earth's or the next planet's?", "I can do it today or do it well. Choose your adventure.", "Adding it to the list of miracles requested this week."] },
-      { question: "Let's make this a recurring weekly sync.", replies: ["Could you share the ongoing decision this meeting needs to support?", "A recurring meeting: because once was not enough.", "I would rather receive a concise written update.", "I am free every week at never o'clock."] }
-    ]
-  },
-  {
-    name: "THE CULTURE ENTHUSIAST",
-    title: "CHIEF FAMILY OFFICER",
-    emoji: "🧑‍💼",
-    messages: [
-      { question: "We are like one big family here.", replies: ["I value the team. I also value clearly defined working hours.", "Lovely. Do I get paid family leave and a family-sized paycheck?", "That explains the generational trauma.", "I was hoping for colleagues, but okay."] },
-      { question: "Could you show more ownership?", replies: ["Sure. Which outcome and decision rights do you mean?", "Happy to own it. Can I also own the budget and the timeline?", "I can own my part. The laws of physics remain independent.", "I have adopted the spreadsheet. It is now my dependent."] },
-      { question: "We need everyone to be a team player.", replies: ["I am glad to collaborate. What specific support is needed?", "Absolutely. Is the team player position salaried?", "Team player, yes. Mind reader, no.", "I am passing the ball back with an agenda attached."] }
-    ]
-  }
-];
-
-const reactions = [
-  "Your professionalism has been noted. Your soul has left the building.",
-  "HR has entered the chat. Your dignity has exited.",
-  "Somewhere, a manager just felt a disturbance in the spreadsheet.",
-  "The typing bubble appeared. Then vanished. Nature is healing."
-];
+const initial: FightSnapshot = { playerHp: 100, bossHp: 100, rage: 0, score: 0, combo: 0, phase: 1, warning: "", message: "Loading office arena…", elapsed: 0, paused: false, ended: null, weapon: null };
+const specials = [
+  ["KEYBOARD FURY", "keyboard", 20], ["LAPTOP LAUNCHER", "laptop", 30], ["COFFEE CATASTROPHE", "coffee", 15],
+  ["OFFICE CHAIR TORNADO", "chair", 35], ["TOTAL CORPORATE MELTDOWN", "meltdown", 50]
+] as const;
 
 export default function BossBattlePage() {
-  const { recordAction, playSound } = useSurvival();
-  const [bossIndex, setBossIndex] = useState(0);
-  const [round, setRound] = useState(0);
-  const [chosen, setChosen] = useState<number | null>(null);
-  const [battlePoints, setBattlePoints] = useState(0);
-  const boss = bosses[bossIndex];
-  const scenario = boss.messages[round % boss.messages.length];
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const engineRef = useRef<OfficeFightEngine | null>(null);
+  const [snapshot, setSnapshot] = useState(initial);
+  const [paused, setPaused] = useState(false);
+  const [error, setError] = useState("");
+  const [started, setStarted] = useState(false);
+  const [timeSurvived, setTimeSurvived] = useState(0);
+  const { points, recordAction, spendPoints, updateCampaign, playSound, campaign } = useSurvival();
+  const recordHit = useCallback((damage: number) => { recordAction(Math.max(1, Math.floor(damage / 5))); }, [recordAction]);
+  const onEnd = useCallback((result: "won" | "lost", score: number, combo: number, elapsed: number) => {
+    setTimeSurvived(elapsed);
+    updateCampaign({ currentStage: "ending", endingStatus: result, bossHealth: result === "won" ? 0 : campaign.bossHealth, playerHealth: result === "lost" ? 0 : campaign.playerHealth });
+  }, [campaign.bossHealth, campaign.playerHealth, updateCampaign]);
 
-  function chooseReply(index: number) {
-    if (chosen !== null) return;
-    setChosen(index);
-    setBattlePoints((score) => score + stylePoints[index]);
-    recordAction(stylePoints[index]);
-    playSound("success");
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || engineRef.current) return;
+    try {
+      const engine = new OfficeFightEngine(canvas, {
+        onChange: (state) => {
+          setSnapshot(state);
+          updateCampaign({ bossHealth: state.bossHp, playerHealth: state.playerHp });
+        },
+        onBossHit: recordHit,
+        onPlayerHit: () => {},
+        onEnd,
+        sound: (kind) => playSound(kind)
+      });
+      engineRef.current = engine;
+      engine.start(); setStarted(true);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to start the arcade game."); }
+    return () => { engineRef.current?.destroy(); engineRef.current = null; };
+  // One engine per mounted canvas. Callbacks are stable or read only; cleanup tears down RAF.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const keyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if (["arrowleft", "arrowright", "arrowdown", " "].includes(key)) event.preventDefault();
+      engine.setKey(key, true);
+      if (event.repeat) return;
+      if (key === "z") engine.attack("light");
+      if (key === "x") engine.attack("heavy");
+      if (key === "w" || key === "arrowup") engine.attack("jump");
+      if (key === "e") engine.attack("pickup");
+      if (key === "f") engine.attack("throw");
+      if (key === "1") engine.attack("special", "keyboard");
+      if (key === "2") engine.attack("special", "laptop");
+      if (key === "3") engine.attack("special", "coffee");
+      if (key === "4") engine.attack("special", "chair");
+      if (key === "5") engine.attack("special", "meltdown");
+    };
+    const keyUp = (event: KeyboardEvent) => engine.setKey(event.key.toLowerCase(), false);
+    window.addEventListener("keydown", keyDown); window.addEventListener("keyup", keyUp);
+    return () => { window.removeEventListener("keydown", keyDown); window.removeEventListener("keyup", keyUp); };
+  }, [started]);
+
+  function setControl(name: "left" | "right" | "crouch" | "block" | "dodge", down: boolean) { engineRef.current?.setControl(name, down); }
+  function togglePause() { const value = !paused; setPaused(value); engineRef.current?.setPaused(value); }
+  function restart() { engineRef.current?.restart(); setPaused(false); setSnapshot({ ...initial, message: "ROUND RESET. Get back in there." }); }
+  function special(move: string, cost: number) {
+    if (points < cost) return;
+    if (!spendPoints(cost)) return;
+    engineRef.current?.attack("special", move);
   }
+  function formatTime(seconds: number) { return `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`; }
 
-  function changeBoss(value: string) {
-    setBossIndex(Number(value));
-    setRound(0);
-    setChosen(null);
-  }
-
-  function randomMessage() {
-    const randomBoss = Math.floor(Math.random() * bosses.length);
-    setBossIndex(randomBoss);
-    setRound(Math.floor(Math.random() * bosses[randomBoss].messages.length));
-    setChosen(null);
-  }
-
-  function nextRound() {
-    setRound((current) => current + 1);
-    setChosen(null);
-  }
-
-  return (
-    <SiteShell active="BOSS BATTLE">
-      <div className="content">
-        <section className="section-heading">
-          <div><h2>Boss Battle.</h2><p>Three managers. Twelve replies. One very patient HR department.</p></div>
-          <span className="status-stamp">ROUND {round + 1} · {boss.name}</span>
-        </section>
-        <div className="game-panel">
-          <div className="boss-toolbar">
-            <label htmlFor="boss-select">YOUR OPPONENT
-              <select id="boss-select" className="boss-select" value={bossIndex} onChange={(event) => changeBoss(event.target.value)}>
-                {bosses.map((item, index) => <option value={index} key={item.name}>{item.name} · {item.title}</option>)}
-              </select>
-            </label>
-            <button type="button" className="pixel-button dark" onClick={randomMessage}>🎲 SURPRISE ME</button>
+  return <SiteShell active="BOSS BATTLE"><div className={styles.page}>
+    <header className={styles.heading}><div><span className={styles.kicker}>ARCADE MODE · 1 PLAYER VS MANAGEMENT</span><h1>BOSS BATTLE</h1><p>Move, jump, dodge, block and throw office supplies. All combat is fictional and cartoonish.</p></div><div className={styles.rage}>✳ {points} RP</div></header>
+    {error ? <div className={styles.error} role="alert">GAME FAILED TO LOAD: {error}<button onClick={() => window.location.reload()}>RELOAD</button></div> : <>
+      <div className={styles.toolbar}><div><b>PHASE {snapshot.phase}</b><span> · SURVIVED {formatTime(snapshot.elapsed)}</span></div><div><button onClick={togglePause}>{paused ? "▶ RESUME" : "Ⅱ PAUSE"}</button><button onClick={restart}>↻ RESTART</button></div></div>
+      <div className={styles.healthRow}><Health name="YOU" hp={snapshot.playerHp} /><Health name="THE TOXIC BOSS" hp={snapshot.bossHp} boss /></div>
+      <div className={`${styles.arena} ${snapshot.warning ? styles.danger : ""} ${snapshot.ended === "won" ? styles.won : ""}`}>
+        <canvas ref={canvasRef} className={styles.canvas} aria-label="Playable side-scrolling office fighting game. Use keyboard controls or touch controls below." />
+        {!started && <div className={styles.loading}>LOADING PIXEL ARENA…</div>}
+      </div>
+      <div className={styles.warningLine} aria-live="assertive">{snapshot.warning ? `⚠ ${snapshot.warning.toUpperCase()} ⚠` : snapshot.message}</div>
+      <div className={styles.infoRow}><span>PHASE {snapshot.phase}/3 · {snapshot.phase === 1 ? "MANAGER IS WARMING UP" : snapshot.phase === 2 ? "PRIORITIES ARE ESCALATING" : "QUARTERLY MELTDOWN"}</span><span>{snapshot.weapon ? `EQUIPPED: ${snapshot.weapon.toUpperCase()}` : "NO THROWABLE EQUIPPED"}</span><span>SCORE {snapshot.score} · COMBO ×{snapshot.combo}</span></div>
+      <section className={styles.controlsWrap}>
+        <h2>ARCADE CONTROLS</h2>
+        <div className={styles.controls}>
+          <div className={styles.movement}>
+            <button onPointerDown={() => setControl("left", true)} onPointerUp={() => setControl("left", false)} onPointerLeave={() => setControl("left", false)} onPointerCancel={() => setControl("left", false)}>◀<small>LEFT</small></button>
+            <button onPointerDown={() => setControl("right", true)} onPointerUp={() => setControl("right", false)} onPointerLeave={() => setControl("right", false)} onPointerCancel={() => setControl("right", false)}>▶<small>RIGHT</small></button>
+            <button onPointerDown={() => setControl("crouch", true)} onPointerUp={() => setControl("crouch", false)} onPointerLeave={() => setControl("crouch", false)}>⌄<small>CROUCH</small></button>
+            <button onPointerDown={() => setControl("block", true)} onPointerUp={() => setControl("block", false)} onPointerLeave={() => setControl("block", false)}>▣<small>BLOCK</small></button>
           </div>
-          <div className="boss-bubble">
-            <small>{boss.emoji} {boss.title} · ACTIVE NOW</small>
-            <p>“{scenario.question}”</p>
-          </div>
-          <h3 style={{fontFamily:"Courier New",fontSize:12,marginTop:22}}>CHOOSE YOUR RESPONSE STYLE:</h3>
-          <div className="choice-list">
-            {scenario.replies.map((reply, index) => (
-              <button
-                className={`choice-button ${chosen === index ? "selected" : ""}`}
-                key={`${scenario.question}-${index}`}
-                onClick={() => chooseReply(index)}
-                disabled={chosen !== null}
-                aria-pressed={chosen === index}
-              >
-                <b className="choice-tag">{styles[index]}</b> {reply}
-              </button>
-            ))}
-          </div>
-          {chosen !== null && (
-            <div className="result-box" role="status" aria-live="polite">
-              <b>SIMULATION SENT · +{stylePoints[chosen]} RAGE POINTS</b><br/>
-              <span>“{scenario.replies[chosen]}”</span><br/><br/>
-              {reactions[(round + chosen + bossIndex) % reactions.length]}
-            </div>
-          )}
-          <div className="game-toolbar" style={{marginTop:20}}>
-            <b>BATTLE SCORE: {battlePoints} RP</b>
-            {chosen !== null && <button className="pixel-button" onClick={nextRound}>NEXT CORPORATE NONSENSE →</button>}
+          <div className={styles.actions}>
+            <button onClick={() => engineRef.current?.attack("jump")}>↑<small>JUMP</small></button><button onClick={() => engineRef.current?.attack("light")}>Z<small>LIGHT</small></button><button onClick={() => engineRef.current?.attack("heavy")}>X<small>HEAVY</small></button>
+            <button onPointerDown={() => setControl("dodge", true)} onPointerUp={() => setControl("dodge", false)} onPointerLeave={() => setControl("dodge", false)}>↗<small>DODGE</small></button><button onClick={() => engineRef.current?.attack("pickup")}>E<small>PICKUP</small></button><button onClick={() => engineRef.current?.attack("throw")}>F<small>THROW</small></button>
           </div>
         </div>
-      </div>
-    </SiteShell>
-  );
+        <p className={styles.keyHelp}>KEYBOARD: A/D or ←/→ MOVE · W/↑ JUMP · S/↓ CROUCH · K/SHIFT BLOCK · SPACE DODGE · Z LIGHT · X HEAVY · E PICKUP · F THROW</p>
+      </section>
+      <section className={styles.specialWrap}><div><h2>RAGE SPECIALS</h2><p>Spend shared Rage Points. Specials hit even at range.</p></div><div className={styles.specials}>{specials.map(([label, key, cost]) => <button key={key} disabled={points < cost || snapshot.ended !== null} onClick={() => special(key, cost)}><b>{label}</b><span>{cost} RP · KEY {specials.indexOf(specials.find((item) => item[1] === key)!) + 1}</span></button>)}</div></section>
+      {snapshot.ended && <section className={styles.result} role="status"><span className={styles.resultStamp}>{snapshot.ended === "won" ? "K.O.!" : "GAME OVER"}</span><h2>{snapshot.ended === "won" ? "BOSS DEFEATED!" : "THE MANAGER WINS THIS ROUND."}</h2><p>Score <b>{snapshot.score.toLocaleString()}</b> · Best combo <b>×{snapshot.combo}</b> · Time survived <b>{formatTime(timeSurvived || snapshot.elapsed)}</b></p><button onClick={restart}>REMATCH →</button></section>}
+      <p className={styles.finePrint}>OBJECTS: E TO PICK UP · F TO THROW. Boss telegraphs every attack. Block, crouch, or jump based on the warning. No realistic violence, only cartoon office chaos.</p>
+    </>}
+  </div></SiteShell>;
 }
+
+function Health({ name, hp, boss = false }: { name: string; hp: number; boss?: boolean }) { return <div className={styles.health}><div><b>{name}</b><span>{hp} HP</span></div><div className={styles.track}><i className={boss ? styles.bossFill : styles.playerFill} style={{ width: `${hp}%` }} /></div></div>; }
